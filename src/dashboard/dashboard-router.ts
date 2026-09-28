@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DashboardService } from './dashboard-service.js';
+import { elicitationBroker } from '../engine/elicitation-broker.js';
 
 function getDashboardHtmlPath(): string {
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
@@ -289,6 +290,34 @@ export function handleDashboardHttpRequest(
         const success = DashboardService.clearDatabaseHistory(db);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ success, db: db || 'data.db' }));
+      } catch (err: any) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+    });
+    return true;
+  }
+
+  // GET /api/dashboard/elicitations/pending — agent questions awaiting a human answer
+  if (req.method === 'GET' && pathname === '/api/dashboard/elicitations/pending') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ pending: elicitationBroker.listPending() }));
+    return true;
+  }
+
+  // POST /api/dashboard/elicitations/answer — answer a pending agent question
+  if (req.method === 'POST' && pathname === '/api/dashboard/elicitations/answer') {
+    readBoundedJsonBody(req, res, (payload) => {
+      try {
+        const id = payload.id || payload.elicitationId;
+        if (!id) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'id is required' }));
+          return;
+        }
+        const ok = elicitationBroker.answer(id, payload.answer, payload.action || 'accept');
+        res.writeHead(ok ? 200 : 404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: ok, id }));
       } catch (err: any) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: err.message }));

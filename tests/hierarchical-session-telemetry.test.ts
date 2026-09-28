@@ -113,13 +113,15 @@ describe('Hierarchical Session-Turn-Step Telemetry & Subagent Rollup', () => {
     // Prompt Turn 1
     const turn = masterThread.createTurn('USER_INPUT');
 
-    // Parent Step 1: invoke_subagent
+    // Parent Step 1: invoke_subagent (metadata mirrors runtime shape: { args })
     const step = turn.createStep({
       stepType: 'TOOL_EXECUTION',
       toolName: 'invoke_subagent',
       metadata: {
-        isSubagent: true,
-        subagentRole: 'Research Specialist',
+        args: {
+          role: 'Research Specialist',
+          taskDescription: 'Inspect workspace files',
+        },
       },
     });
 

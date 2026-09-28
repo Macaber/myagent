@@ -166,39 +166,61 @@ export const editTool: AgentTool<{ filePath: string; oldStr: string; newStr: str
   },
   async execute(params, context) {
     const fullPath = context.workspaceJail.resolvePath(params.filePath);
-    // Serialize writers per file: parallel edits must not read-modify-write over each other
+    // Serialize writers per file: parallel edits must not read-modify-write over each other.
+    // The file itself is opened O_NOFOLLOW (see openWorkspaceFile): the fd pins
+    // the exact inode, so a symlink swap mid-edit fails instead of hijacking.
     return withFileLock(fullPath, async () => {
-      if (!fs.existsSync(fullPath)) {
-        throw new Error(`File not found: ${params.filePath}`);
+      let fd: number;
+      try {
+        ({ fd } = context.workspaceJail.openWorkspaceFile(params.filePath, fs.constants.O_RDWR));
+      } catch (err: any) {
+        if (err?.code === 'ENOENT') throw new Error(`File not found: ${params.filePath}`);
+        if (err?.code === 'ELOOP') {
+          throw new Error(`[Security Error] Refusing to edit symlink-swapped file '${params.filePath}'`);
+        }
+        throw err;
       }
+      try {
+        const MAX_EDIT_BYTES = 5 * 1024 * 1024;
+        const size = fs.fstatSync(fd).size;
+        if (size > MAX_EDIT_BYTES) {
+          throw new Error(
+            `File '${params.filePath}' is ${(size / 1024 / 1024).toFixed(1)}MB (limit 5MB). Split the edit into smaller anchored replacements.`
+          );
+        }
+        const content = fs.readFileSync(fd, 'utf8');
+        const occurrences = content.split(params.oldStr).length - 1;
 
-      const content = fs.readFileSync(fullPath, 'utf8');
-      const occurrences = content.split(params.oldStr).length - 1;
+        if (occurrences === 0) {
+          throw new Error(`Target oldStr not found in ${params.filePath}. Ensure exact whitespace and line matches.`);
+        }
 
-      if (occurrences === 0) {
-        throw new Error(`Target oldStr not found in ${params.filePath}. Ensure exact whitespace and line matches.`);
+        if (occurrences > 1 && !params.allowMultiple) {
+          throw new Error(
+            `Target oldStr found ${occurrences} times in ${params.filePath}. Specify unique surrounding context or set allowMultiple=true.`
+          );
+        }
+
+        const newContent = params.allowMultiple
+          ? content.replaceAll(params.oldStr, params.newStr)
+          : content.replace(params.oldStr, params.newStr);
+
+        fs.ftruncateSync(fd, 0);
+        fs.writeFileSync(fd, newContent, 'utf8');
+
+        // Record file modification in Blackboard
+        context.blackboard.appendArtifact({
+          artifactId: `art_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          filePath: params.filePath,
+          action: 'MODIFY',
+        });
+
+        return `Successfully replaced ${params.allowMultiple ? occurrences : 1} occurrence(s) in ${params.filePath}.`;
+      } finally {
+        try {
+          fs.closeSync(fd);
+        } catch {}
       }
-
-      if (occurrences > 1 && !params.allowMultiple) {
-        throw new Error(
-          `Target oldStr found ${occurrences} times in ${params.filePath}. Specify unique surrounding context or set allowMultiple=true.`
-        );
-      }
-
-      const newContent = params.allowMultiple
-        ? content.replaceAll(params.oldStr, params.newStr)
-        : content.replace(params.oldStr, params.newStr);
-
-      fs.writeFileSync(fullPath, newContent, 'utf8');
-
-      // Record file modification in Blackboard
-      context.blackboard.appendArtifact({
-        artifactId: `art_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        filePath: params.filePath,
-        action: 'MODIFY',
-      });
-
-      return `Successfully replaced ${params.allowMultiple ? occurrences : 1} occurrence(s) in ${params.filePath}.`;
     });
   },
 };
@@ -220,8 +242,14 @@ export const writeTool: AgentTool<{ filePath: string; content: string; overwrite
   async execute(params, context) {
     const fullPath = context.workspaceJail.resolvePath(params.filePath);
     return withFileLock(fullPath, async () => {
-      const exists = fs.existsSync(fullPath);
-      if (exists && params.overwrite === false) {
+      // Advisory pre-check for logging + overwrite=false fast path (open is authoritative)
+      let existed = false;
+      try {
+        existed = fs.lstatSync(fullPath).isFile() || fs.lstatSync(fullPath).isSymbolicLink();
+      } catch {
+        existed = false;
+      }
+      if (existed && params.overwrite === false) {
         throw new Error(`File already exists at ${params.filePath} and overwrite=false`);
       }
 
@@ -230,12 +258,36 @@ export const writeTool: AgentTool<{ filePath: string; content: string; overwrite
         fs.mkdirSync(dir, { recursive: true });
       }
 
-      fs.writeFileSync(fullPath, params.content, 'utf8');
+      const O = fs.constants;
+      const flags =
+        params.overwrite === false
+          ? O.O_RDWR | O.O_CREAT | O.O_EXCL | O.O_NOFOLLOW // atomic: fail if raced into existence
+          : O.O_RDWR | O.O_CREAT | O.O_NOFOLLOW;
+      let fd: number;
+      try {
+        ({ fd } = context.workspaceJail.openWorkspaceFile(params.filePath, flags, 0o644));
+      } catch (err: any) {
+        if (err?.code === 'EEXIST') {
+          throw new Error(`File already exists at ${params.filePath} and overwrite=false`);
+        }
+        if (err?.code === 'ELOOP') {
+          throw new Error(`[Security Error] Refusing to write symlink-swapped file '${params.filePath}'`);
+        }
+        throw err;
+      }
+      try {
+        fs.ftruncateSync(fd, 0);
+        fs.writeFileSync(fd, params.content, 'utf8');
+      } finally {
+        try {
+          fs.closeSync(fd);
+        } catch {}
+      }
 
       context.blackboard.appendArtifact({
         artifactId: `art_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         filePath: params.filePath,
-        action: exists ? 'MODIFY' : 'CREATE',
+        action: existed ? 'MODIFY' : 'CREATE',
       });
 
       return `Successfully wrote ${params.content.length} characters to ${params.filePath}.`;

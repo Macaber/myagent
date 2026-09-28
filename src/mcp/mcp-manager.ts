@@ -18,8 +18,78 @@ interface ActiveServer {
 
 export class McpManager {
   private servers = new Map<string, ActiveServer>();
+  // Auto-remount guards: one in-flight remount per server + cooldown
+  private remountInflight = new Map<string, Promise<void>>();
+  private lastRemountAt = new Map<string, number>();
+  private static readonly REMOUNT_COOLDOWN_MS = 2000;
 
   constructor(private readonly toolRegistry: ToolRegistry) {}
+
+  private isTransportDeadError(err: any): boolean {
+    const msg = String(err?.message || '');
+    return (
+      /timed out/i.test(msg) ||
+      /aborted/i.test(msg) ||
+      /not connected/i.test(msg) ||
+      /exited unexpectedly/i.test(msg) ||
+      /is closing/i.test(msg)
+    );
+  }
+
+  /**
+   * Call a tool on a mounted server, transparently remounting once when the
+   * transport died (timeout / abort kill / crash) and retrying the call.
+   * Remounts are de-duplicated per server and cooldown-guarded.
+   */
+  public async callServerTool(
+    serverId: string,
+    toolName: string,
+    args: Record<string, any>,
+    signal?: AbortSignal
+  ): Promise<import('./types.js').McpToolCallResult> {
+    const active = this.servers.get(serverId);
+    if (!active) {
+      throw new Error(`MCP server '${serverId}' is not mounted`);
+    }
+    try {
+      return await active.client.callTool(toolName, args, 60000, signal);
+    } catch (err: any) {
+      if (!this.isTransportDeadError(err)) throw err;
+      // One transparent remount + retry
+      await this.remountServer(serverId);
+      const retry = this.servers.get(serverId);
+      if (!retry) throw err;
+      return retry.client.callTool(toolName, args, 60000, signal);
+    }
+  }
+
+  private async remountServer(serverId: string): Promise<void> {
+    const existing = this.remountInflight.get(serverId);
+    if (existing) {
+      await existing;
+      return;
+    }
+    const last = this.lastRemountAt.get(serverId) || 0;
+    if (Date.now() - last < McpManager.REMOUNT_COOLDOWN_MS) {
+      return;
+    }
+    const active = this.servers.get(serverId);
+    if (!active) return;
+    const config = active.config;
+    let run!: Promise<void>;
+    run = (async () => {
+      try {
+        await this.mountServer(config);
+      } finally {
+        this.lastRemountAt.set(serverId, Date.now());
+        if (this.remountInflight.get(serverId) === run) {
+          this.remountInflight.delete(serverId);
+        }
+      }
+    })();
+    this.remountInflight.set(serverId, run);
+    await run;
+  }
 
   /**
    * Dynamically mount an external MCP server, discover its tools,
@@ -47,8 +117,9 @@ export class McpManager {
           description: `[MCP Server: ${config.id}] ${mcpTool.description || mcpTool.name}`,
           riskLevel,
           parameters: mcpTool.inputSchema || { type: 'object', properties: {} },
-          async execute(params: any) {
-            const res = await client.callTool(mcpTool.name, params || {});
+          execute: async (params: any, ctx?: any) => {
+            // Route via the manager so dead transports auto-remount + retry once
+            const res = await this.callServerTool(config.id, mcpTool.name, params || {}, ctx?.abortSignal);
             if (res.isError) {
               const errText = res.content
                 ?.map((c) => c.text)

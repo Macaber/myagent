@@ -90,6 +90,33 @@ async function main() {
     }
   });
 
+  // Handle elicitation (agent `question` tool) in CLI: truly blocking on TTY
+  client.handlers.onCreateElicitation = async (params: any) => {
+    const message = params?.message || 'Agent question';
+    const options = params?.requestedSchema?.properties?.answer?.enum;
+    if (process.stdin.isTTY) {
+      const rl = readline.createInterface({
+        input: process.stdin,
+        output: process.stdout,
+      });
+      console.log(`\n\x1b[36m❓ [Agent 提问]: ${message}\x1b[0m`);
+      if (Array.isArray(options) && options.length > 0) {
+        console.log(`   选项: [${options.join(' / ')}]`);
+      }
+      const answer: string = await new Promise((resolve) => {
+        rl.question('   你的回答 (回车跳过): ', (a) => {
+          rl.close();
+          resolve(a);
+        });
+      });
+      const text = answer.trim();
+      console.log(text ? `\x1b[32m   [已回答]\x1b[0m\n` : `\x1b[90m   [已跳过]\x1b[0m\n`);
+      return { action: text ? 'accept' : 'cancel', content: text ? { answer: text } : null };
+    }
+    console.warn(`\n\x1b[33m[问答跳过] 非交互式环境，问题已记录: ${message}\x1b[0m\n`);
+    return { action: 'cancel', content: null };
+  };
+
   // Handle HITL permissions in CLI
   client.onRequestPermission((req, respond) => {
     if (autoApprove) {

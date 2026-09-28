@@ -123,4 +123,40 @@ export class WorkspaceJail {
       return false;
     }
   }
+
+  /**
+   * Open a workspace file without following a trailing symlink (O_NOFOLLOW).
+   *
+   * Symlinks that resolve inside the workspace stay allowed: they are resolved
+   * to their real path first (still jail-checked), and the real path is opened
+   * with O_NOFOLLOW — so a symlink swap between check and open can't redirect
+   * the file descriptor anywhere else (open fails ELOOP instead).
+   */
+  public openWorkspaceFile(
+    targetPath: string,
+    flags: number,
+    mode?: number
+  ): { fd: number; realPath: string } {
+    const resolved = this.resolvePath(targetPath);
+    let real = resolved;
+    try {
+      const lst = fs.lstatSync(resolved);
+      if (lst.isSymbolicLink()) {
+        real = fs.realpathSync(resolved);
+        const rootWithSep = this.normalizedRoot.endsWith(path.sep)
+          ? this.normalizedRoot
+          : this.normalizedRoot + path.sep;
+        if (real !== this.normalizedRoot && !real.startsWith(rootWithSep)) {
+          throw new Error(
+            `[Security Error] Path '${targetPath}' escapes workspace root via symlink`
+          );
+        }
+      }
+    } catch (err: any) {
+      if (err?.message?.startsWith('[Security Error]')) throw err;
+      // ENOENT etc: fall through — open() will create or report it
+    }
+    const fd = fs.openSync(real, flags | fs.constants.O_NOFOLLOW, mode);
+    return { fd, realPath: real };
+  }
 }

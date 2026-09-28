@@ -44,15 +44,17 @@ function normalizeParams(raw: any): string {
   }
 }
 
+import { getAgentConfig } from '../config/agent-config.js';
+
 export class LoopDetector {
   private history: ActionFingerprint[] = [];
   private editTargetHistory: string[] = []; // Tracks modified file keys for oscillation detection
   private modelIterations: number = 0;
 
   constructor(
-    private readonly maxStepsPerTurn: number = Number(process.env.MAX_STEPS_PER_TURN) || 60,
+    private readonly maxStepsPerTurn: number = getAgentConfig().maxStepsPerTurn,
     private readonly maxConsecutiveSameAction: number = 2,
-    private readonly maxModelIterations: number = Number(process.env.MAX_MODEL_ITERATIONS) || 12
+    private readonly maxModelIterations: number = getAgentConfig().maxModelIterations
   ) {}
 
   public recordModelIteration(): void {

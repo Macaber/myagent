@@ -24,6 +24,7 @@ import {
   convertToChatMessages,
 } from './agent-message.js';
 import { shouldCompact, compactHistory } from './compaction.js';
+import { getAgentConfig } from '../config/agent-config.js';
 
 export interface DirectAgentLoopOptions {
   threadContext: ThreadContext;
@@ -86,8 +87,9 @@ export class DirectAgentLoop {
       },
     ];
 
-    const maxStepsPerTurn = maxSteps ?? (Number(process.env.MAX_STEPS_PER_TURN) || 60);
-    const maxModelIterations = Number(process.env.MAX_MODEL_ITERATIONS) || 12;
+    const cfg = getAgentConfig();
+    const maxStepsPerTurn = maxSteps ?? cfg.maxStepsPerTurn;
+    const maxModelIterations = cfg.maxModelIterations;
     const loopDetector = new LoopDetector(maxStepsPerTurn, 2, maxModelIterations);
 
     // ACP elicitation bridge for the `question` tool (shared kernel helper)

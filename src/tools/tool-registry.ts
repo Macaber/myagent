@@ -4,6 +4,7 @@ import { ApprovalGate } from '../security/approval-gate.js';
 import { WorkspaceJail } from '../security/workspace-jail.js';
 import { MemoryCompactor } from '../context/memory-compactor.js';
 import { Blackboard } from '../context/blackboard.js';
+import { getAgentConfig } from '../config/agent-config.js';
 
 export interface ToolExecutionContext {
   threadId: string;
@@ -36,11 +37,32 @@ export interface AgentTool<TParams = any> {
 
 export class ToolRegistry {
   private tools = new Map<string, AgentTool>();
+  // Concurrency gate: an LLM fanning out N×bash must not fork-bomb the host.
+  // Permits are always released in finally; acquisition is FIFO-ish.
+  private inFlight = 0;
+  private readonly waiters: Array<() => void> = [];
 
   constructor(
     private readonly approvalGate?: ApprovalGate,
     private readonly memoryCompactor: MemoryCompactor = new MemoryCompactor()
   ) {}
+
+  private async acquireSlot(max: number): Promise<void> {
+    if (this.inFlight < max) {
+      this.inFlight++;
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      this.waiters.push(resolve);
+    });
+    this.inFlight++;
+  }
+
+  private releaseSlot(): void {
+    this.inFlight = Math.max(0, this.inFlight - 1);
+    const next = this.waiters.shift();
+    if (next) next();
+  }
 
   public registerTool(tool: AgentTool): void {
     this.tools.set(tool.name, tool);
@@ -110,9 +132,39 @@ export class ToolRegistry {
       });
     }
 
-    // 2. Execute Tool
+    // 2. Execute Tool with concurrency gate + timeout + linked abort
+    const cfg = getAgentConfig();
+    await this.acquireSlot(cfg.maxToolConcurrency);
+    // Abort the tool when the caller cancels OR the tool times out.
+    // Promise.race bounds the *wait* even for tools that ignore the signal.
+    const timeoutController = new AbortController();
+    const timeoutMs = cfg.toolTimeoutMs;
+    const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
+    (timer as any)?.unref?.();
+    const onCallerAbort = () => timeoutController.abort();
+    context.abortSignal?.addEventListener('abort', onCallerAbort, { once: true });
+    const TOOL_TIMEOUT = Symbol('tool-timeout');
     try {
-      const rawOutput = await tool.execute(rawParams, context);
+      const run = tool.execute(rawParams, {
+        ...context,
+        abortSignal: timeoutController.signal,
+      });
+      // Avoid unhandled rejection if the timeout wins the race below
+      run.catch(() => {});
+      const rawOutput = await Promise.race([
+        run,
+        new Promise<never>((_, reject) =>
+          timeoutController.signal.addEventListener('abort', () =>
+            reject(
+              context.abortSignal?.aborted
+                ? new Error('Tool aborted by client')
+                : Object.assign(new Error(`Tool timed out after ${timeoutMs}ms`), {
+                    [TOOL_TIMEOUT]: true,
+                  })
+            )
+          )
+        ),
+      ]);
       const truncated = this.memoryCompactor.truncateToolOutput(rawOutput, {
         toolName: name,
         stepId: context.stepId,
@@ -122,11 +174,22 @@ export class ToolRegistry {
         isTruncated: truncated.isTruncated,
       };
     } catch (err: any) {
+      if (err?.[TOOL_TIMEOUT]) {
+        return {
+          output: `Error executing ${name}: timed out after ${timeoutMs}ms`,
+          isTruncated: false,
+          error: `Tool '${name}' timed out after ${timeoutMs}ms`,
+        };
+      }
       return {
         output: `Error executing ${name}: ${err.message}`,
         isTruncated: false,
         error: err.message,
       };
+    } finally {
+      clearTimeout(timer);
+      context.abortSignal?.removeEventListener('abort', onCallerAbort);
+      this.releaseSlot();
     }
   }
 }

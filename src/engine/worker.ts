@@ -9,6 +9,7 @@ import { ErrorClassifier } from './error-classifier.js';
 import { VerificationGuard } from './verification-guard.js';
 import { ToolRouter } from './tool-router.js';
 import { DynamicContextAssembler } from '../context/dynamic-context-assembler.js';
+import { getAgentConfig } from '../config/agent-config.js';
 import {
   aggregateStream,
   parseToolCalls,
@@ -63,8 +64,9 @@ export class WorkerAgent {
       },
     ];
 
-    const maxStepsPerTurn = maxStepsOverride ?? (Number(process.env.MAX_STEPS_PER_TURN) || 60);
-    const maxModelIterations = Number(process.env.MAX_MODEL_ITERATIONS) || 12;
+    const cfg = getAgentConfig();
+    const maxStepsPerTurn = maxStepsOverride ?? cfg.maxStepsPerTurn;
+    const maxModelIterations = cfg.maxModelIterations;
     const loopDetector = new LoopDetector(maxStepsPerTurn, 2, maxModelIterations);
     let forcedAnswerAttempt = false;
     let consecutiveVerificationFailures = 0;

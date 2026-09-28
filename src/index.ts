@@ -2,6 +2,7 @@
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { AgentDatabase } from './persistence/db.js';
 import { getMyAgentHome, getDefaultDbPath, getSkillsDir, getMcpConfigPath, getEnvFilePath } from './config/paths.js';
@@ -205,6 +206,12 @@ export interface AgentRuntimeOptions {
    * (or set MYAGENT_REQUIRE_AUTH=true).
    */
   requireAuth?: boolean;
+  /**
+   * When true, session/task cwd values must already exist as directories.
+   * Default false because cwd also serves as a logical filter key.
+   * (or set MYAGENT_STRICT_CWD=true).
+   */
+  strictCwd?: boolean;
 }
 
 export function extractPromptText(raw: any): string {
@@ -400,8 +407,26 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
   // may be a filter key or a dir created later — so only normalize here.
   // Containment is enforced per-thread by WorkspaceJail; remote deployments
   // should additionally enable requireAuth (MYAGENT_REQUIRE_AUTH=true).
+  // Hardened deployments can set strictCwd (MYAGENT_STRICT_CWD=true) to reject
+  // non-existent session directories instead of accepting them.
+  const strictCwd = options.strictCwd ?? process.env.MYAGENT_STRICT_CWD === 'true';
   const resolveSessionCwd = (requested: string | undefined): string => {
-    return path.resolve(requested || root);
+    const resolved = path.resolve(requested || root);
+    if (strictCwd) {
+      let stat: fs.Stats | null = null;
+      try {
+        stat = fs.statSync(resolved);
+      } catch {
+        stat = null;
+      }
+      if (!stat || !stat.isDirectory()) {
+        throw {
+          code: ACP_ERROR_CODES.INVALID_PARAMS,
+          message: `Session cwd '${requested}' does not exist or is not a directory (strictCwd enabled)`,
+        };
+      }
+    }
+    return resolved;
   };
 
   // Register Subagent Manager & Tool
@@ -472,11 +497,17 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
   });
 
   let nextSessionSeq = 1;
+  // Unguessable auto ids: timestamp + seq (ordering/debug) + crypto random
+  // (so SSE ?sessionId= subscriptions can't be guessed by strangers).
+  const newSessionId = (): string => {
+    const rand = randomUUID().slice(0, 8);
+    return `session_${Date.now().toString(36)}_${nextSessionSeq++}_${rand}`;
+  };
 
   // ACP: session/new
   dispatcher.registerMethod<NewSessionRequest, NewSessionResponse>('session/new', async (params) => {
     assertAuthenticated('session/new');
-    const sessionId = (params as any)?.sessionId || `session_${Date.now()}_${nextSessionSeq++}`;
+    const sessionId = (params as any)?.sessionId || newSessionId();
     const cwd = resolveSessionCwd(
       params?.cwd || (params as any)?.workspacePath || ((params as any)?.roots && (params as any)?.roots[0])
     );
@@ -1130,7 +1161,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions = {}) {
 
   dispatcher.registerMethod<TaskStartParams, TaskStartResult>('task/start', async (params) => {
     assertAuthenticated('task/start');
-    const sessionId = params.taskId || `session_${Date.now()}`;
+    const sessionId = params.taskId || newSessionId();
     const threadId = sessionId;
     const workspace = params.workspacePath ? resolveSessionCwd(params.workspacePath) : root;
 
@@ -1303,21 +1334,27 @@ if (isDirectExecution()) {
   } else {
     let mode: 'stdio' | 'http' | 'dual' = 'stdio';
     let port = 3000;
+    let host = '127.0.0.1';
 
     for (const arg of args) {
       if (arg.startsWith('--mode=')) mode = arg.split('=')[1] as any;
       if (arg === '--http') mode = 'http';
       if (arg === '--dual') mode = 'dual';
       if (arg.startsWith('--port=')) port = parseInt(arg.split('=')[1], 10);
+      if (arg.startsWith('--host=')) host = arg.split('=')[1];
     }
 
   // Write status to stderr so stdout remains 100% clean JSON-RPC for ACP stdio clients
   console.error(`[MyAgent] Starting Agent Runtime (mode: ${mode}, port: ${port})...`);
+  if ((mode === 'http' || mode === 'dual') && host !== '127.0.0.1' && host !== 'localhost' && !process.env.MYAGENT_HTTP_TOKEN) {
+    console.error('[MyAgent] WARNING: non-loopback HTTP bind without MYAGENT_HTTP_TOKEN — SSE/RPC are unauthenticated. Set a token.');
+  }
   const runtime = createAgentRuntime({
     workspaceRoot: process.cwd(),
     dbPath: getDefaultDbPath(),
     transportMode: mode,
     httpPort: port,
+    httpHost: host,
     autoDiscoverProvider: true,
   });
 

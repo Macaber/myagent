@@ -2,6 +2,7 @@ import { ChatMessage } from '../provider/types.js';
 import { Blackboard } from './blackboard.js';
 import { SkillRegistry } from '../skills/skill-registry.js';
 import { MemoryCompactor } from './memory-compactor.js';
+import { getAgentConfig } from '../config/agent-config.js';
 
 export interface AssembleContextParams {
   threadPrompt: string;
@@ -31,6 +32,7 @@ Operating Principles:
 4. Project Overview & Explanation Discipline: For questions asking about project purpose, architecture, or codebase overview: Inspecting 1-2 high-level files (such as README.md, package.json, or top-level directory listing) is SUFFICIENT. You MUST immediately synthesize and deliver the final answer once the main purpose and stack are identified. DO NOT recursively inspect or read implementation files line-by-line.`;
 
   private cachedMaxChars?: number;
+  private cachedMaxCharsEnv?: string;
 
   // L2 memoization: milestone-scoped sections are invariant across ReAct steps
   // until the blackboard changes. Keyed by turn + blackboard version.
@@ -39,8 +41,11 @@ Operating Principles:
 
   private resolveMaxChars(override?: number): number {
     if (override !== undefined) return override;
-    if (this.cachedMaxChars === undefined) {
-      this.cachedMaxChars = Number(process.env.MAX_CONTEXT_CHARACTERS) || 48000;
+    // Centralized parsing; re-resolve when the env value changes (tests, reloads)
+    const envVal = process.env.MAX_CONTEXT_CHARACTERS;
+    if (this.cachedMaxChars === undefined || this.cachedMaxCharsEnv !== envVal) {
+      this.cachedMaxCharsEnv = envVal;
+      this.cachedMaxChars = getAgentConfig().maxContextChars;
     }
     return this.cachedMaxChars;
   }

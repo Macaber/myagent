@@ -41,6 +41,14 @@ export class OpenAIProvider {
   public static sanitizeMessages(messages: ChatMessage[]): ChatMessage[] {
     const sanitized: ChatMessage[] = [];
     let pendingToolCallIds = new Set<string>();
+    let generated = 0;
+    const ensureId = (tc: { id?: string }): string => {
+      // Never drop id-less tool calls (old code filtered them, orphaning pairs).
+      // Assign a deterministic placeholder so request/response stay paired.
+      if (tc.id) return tc.id;
+      generated++;
+      return `call_placeholder_${generated}_${Date.now().toString(36)}`;
+    };
 
     for (const msg of messages) {
       if (msg.role === 'tool') {
@@ -70,10 +78,12 @@ export class OpenAIProvider {
         }
 
         if (msg.role === 'assistant' && msg.tool_calls && msg.tool_calls.length > 0) {
-          pendingToolCallIds = new Set(msg.tool_calls.map((tc) => tc.id).filter(Boolean));
+          const withIds = msg.tool_calls.map((tc) => (tc.id ? tc : { ...tc, id: ensureId(tc) }));
+          pendingToolCallIds = new Set(withIds.map((tc) => tc.id));
+          sanitized.push({ ...msg, tool_calls: withIds });
+        } else {
+          sanitized.push(msg);
         }
-
-        sanitized.push(msg);
       }
     }
 

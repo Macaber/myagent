@@ -489,7 +489,9 @@ export class DashboardService {
 
     try {
       const mappedId = sessionId.startsWith('task_') ? sessionId.replace(/^task_/, 'session_') : (sessionId.startsWith('session_') ? sessionId.replace(/^session_/, 'task_') : sessionId);
-      const sessionRow = db.prepare('SELECT * FROM threads WHERE thread_id = ? OR session_id = ? OR thread_id = ? OR session_id = ? LIMIT 1').get(sessionId, sessionId, mappedId, mappedId) as any;
+      const sessionRow = db.prepare(
+        'SELECT thread_id, session_id, parent_thread_id, current_state, prompt, workspace_path, created_at, updated_at, completed_at, total_duration_ms, total_prompt_tokens, total_completion_tokens, total_tokens, total_turns, total_steps, error_message FROM threads WHERE thread_id = ? OR session_id = ? OR thread_id = ? OR session_id = ? LIMIT 1'
+      ).get(sessionId, sessionId, mappedId, mappedId) as any;
       if (!sessionRow) return null;
 
       const effectiveId = sessionRow.session_id || sessionRow.thread_id;
@@ -567,17 +569,23 @@ export class DashboardService {
         };
       });
 
-      // Query child sessions steps so invoke_subagent steps can nest them
-      const childSessionIds = childRows.map((c) => c.thread_id);
+      // Family steps in ONE query (self + all children via subquery): no dynamic
+      // IN list (avoids the 999-variable cap) and a single round trip. Rows are
+      // partitioned in memory into own steps vs childStepsMap.
       const childStepsMap = new Map<string, StepDetail[]>();
+      {
+        const familyStepRows = db.prepare(`
+          SELECT step_id, turn_id, thread_id, step_index, step_type, tool_name, status,
+                 started_at, completed_at, duration_ms, prompt_tokens, completion_tokens,
+                 total_tokens, error_message, metadata
+          FROM steps
+          WHERE thread_id = ? OR thread_id = ?
+             OR thread_id IN (SELECT thread_id FROM threads WHERE parent_thread_id = ? OR parent_thread_id = ?)
+          ORDER BY thread_id, turn_id, step_index ASC
+        `).all(rawSessionId, effectiveId, rawSessionId, effectiveId) as any[];
 
-      if (childSessionIds.length > 0) {
-        const placeholders = childSessionIds.map(() => '?').join(',');
-        const childStepRows = db.prepare(`
-          SELECT * FROM steps WHERE thread_id IN (${placeholders}) ORDER BY step_index ASC
-        `).all(...childSessionIds) as any[];
-
-        for (const cs of childStepRows) {
+        for (const cs of familyStepRows) {
+          if (cs.thread_id === rawSessionId || cs.thread_id === effectiveId) continue;
           let parsedMetadata: any = null;
           if (cs.metadata) {
             try {
@@ -616,17 +624,31 @@ export class DashboardService {
         }
       }
 
-      // Query turns
+      // Query turns (own thread only, explicit columns; user_prompt is
+      // migration-gated — legacy DBs may lack it, so probe first)
+      let hasUserPrompt = true;
+      try {
+        const cols = db.prepare(`SELECT name FROM pragma_table_info('turns')`).all() as any[];
+        hasUserPrompt = cols.some((c) => c.name === 'user_prompt');
+      } catch {}
       const turnRows = db.prepare(`
-        SELECT * FROM turns WHERE thread_id = ? OR thread_id = ? ORDER BY turn_index ASC
+        SELECT turn_id, thread_id, turn_index, turn_type, milestone_id, status, started_at,
+               completed_at, duration_ms, prompt_tokens, completion_tokens, total_tokens,
+               step_count, summary${hasUserPrompt ? ', user_prompt' : ''}
+        FROM turns WHERE thread_id = ? OR thread_id = ? ORDER BY turn_index ASC
       `).all(rawSessionId, effectiveId) as any[];
 
-      // Query steps
+      // Query own steps (explicit columns; child steps already in childStepsMap above)
       const stepRows = db.prepare(`
-        SELECT * FROM steps WHERE thread_id = ? OR thread_id = ? ORDER BY turn_id, step_index ASC
+        SELECT step_id, turn_id, thread_id, step_index, step_type, tool_name, status,
+               started_at, completed_at, duration_ms, prompt_tokens, completion_tokens,
+               total_tokens, error_message, metadata
+        FROM steps WHERE thread_id = ? OR thread_id = ? ORDER BY turn_id, step_index ASC
       `).all(rawSessionId, effectiveId) as any[];
 
       const stepsByTurn = new Map<string, StepDetail[]>();
+      // Each child thread's steps attach to at most one parent invoke step
+      const consumedChildThreads = new Set<string>();
 
       for (const s of stepRows) {
         let parsedMetadata: any = null;
@@ -652,14 +674,42 @@ export class DashboardService {
 
         let subagentSteps: StepDetail[] | undefined;
         if (isSubagent && childRows.length > 0) {
-          // Find matching child thread
-          const matched = childRows.find((c) => {
-            if (subagentRole && c.role === subagentRole) return true;
-            return true;
-          });
-          if (matched && childStepsMap.has(matched.thread_id)) {
-            subagentSteps = childStepsMap.get(matched.thread_id);
+          // Precise matching: child prompts are `[Subagent: <role>] <taskDescription>`,
+          // so match on task description (consuming each child once). Never
+          // attach the wrong child's steps (old code matched the first child always).
+          const roleOf = (c: any): string => {
+            const m = String(c.prompt || '').match(/^\[Subagent:\s*([^\]]+)\]/i);
+            return (m ? m[1].trim() : 'subagent').toLowerCase();
+          };
+          const takeChildSteps = (pred: (c: any) => boolean): StepDetail[] | undefined => {
+            const matched = childRows.find((c) => !consumedChildThreads.has(c.thread_id) && pred(c));
+            if (!matched) return undefined;
+            consumedChildThreads.add(matched.thread_id);
+            return childStepsMap.get(matched.thread_id);
+          };
+          const args = parsedMetadata?.args || {};
+          const specs: Array<{ role?: string; taskDescription?: string }> = Array.isArray(args.subagents) && args.subagents.length > 0
+            ? args.subagents
+            : [{ role: subagentRole, taskDescription: args.taskDescription }];
+          const collected: StepDetail[] = [];
+          for (const spec of specs) {
+            const desc = typeof spec.taskDescription === 'string' ? spec.taskDescription : '';
+            let steps =
+              desc.length > 0
+                ? takeChildSteps((c) => String(c.prompt || '').includes(desc))
+                : undefined;
+            if (!steps && spec.role) {
+              const want = String(spec.role).toLowerCase();
+              steps = takeChildSteps((c) => roleOf(c) === want);
+            }
+            // Legacy tolerance: pre-args-shape fixtures carry no description or
+            // role — attach the first unconsumed child rather than nothing.
+            if (!steps && !args.taskDescription && !args.subagents && !spec.role) {
+              steps = takeChildSteps(() => true);
+            }
+            if (steps) collected.push(...steps);
           }
+          if (collected.length > 0) subagentSteps = collected;
         }
 
         const stepDetail: StepDetail = {

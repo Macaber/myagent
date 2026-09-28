@@ -7,6 +7,7 @@ import { BreakpointResumer } from './breakpoint-resumer.js';
 import { ArtifactManager } from './artifacts.js';
 import { ThreadMetricsReport } from '../persistence/telemetry-store.js';
 import { ToolRegistry } from '../tools/tool-registry.js';
+import { getAgentConfig } from '../config/agent-config.js';
 
 export interface TaskRunnerConfig {
   maxTurns?: number;
@@ -214,7 +215,7 @@ export class TaskRunner {
       // parallel batch; single ready milestone keeps the legacy serial path.
       const batchSize = Math.min(
         readyMilestones.length,
-        (this.config.maxParallelMilestones ?? Number(process.env.MAX_PARALLEL_MILESTONES)) || 3
+        this.config.maxParallelMilestones ?? getAgentConfig().maxParallelMilestones
       );
       const batch = readyMilestones.slice(0, Math.max(batchSize, 1));
       for (const m of batch) {

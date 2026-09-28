@@ -122,12 +122,27 @@ export const questionTool: AgentTool<{ question: string; options?: string[] }> =
     }
     const question = params.question.slice(0, 2000);
     if (context.requestElicitation) {
-      const res = await context.requestElicitation({
-        question,
-        options: params.options,
-        threadId: context.threadId,
-        turnId: context.turnId,
+      // Abort-aware: a cancelled turn must not leave the question hanging
+      const onAbort = new Promise<never>((_, reject) => {
+        if (context.abortSignal?.aborted) {
+          reject(new Error('Question wait aborted by client'));
+          return;
+        }
+        context.abortSignal?.addEventListener('abort', () => reject(new Error('Question wait aborted by client')), {
+          once: true,
+        });
       });
+      // Swallow the loser's late settlement
+      onAbort.catch(() => {});
+      const res = await Promise.race([
+        context.requestElicitation({
+          question,
+          options: params.options,
+          threadId: context.threadId,
+          turnId: context.turnId,
+        }),
+        onAbort,
+      ]);
       const answer = res.answer ?? `[${res.action}]`;
       try {
         context.blackboard.set(`question_${Date.now()}`, { question, answer, action: res.action });
@@ -166,11 +181,18 @@ export const patchTool: AgentTool<{ filePath: string; patch: string }> = {
     const fullPath = context.workspaceJail.resolvePath(params.filePath);
     // Serialize writers per file (see file-lock.ts)
     return withFileLock(fullPath, async () => {
-    if (!fs.existsSync(fullPath)) {
-      throw new Error(`Target file ${params.filePath} not found`);
+    let fd: number;
+    try {
+      ({ fd } = context.workspaceJail.openWorkspaceFile(params.filePath, fs.constants.O_RDWR));
+    } catch (err: any) {
+      if (err?.code === 'ENOENT') throw new Error(`Target file ${params.filePath} not found`);
+      if (err?.code === 'ELOOP') {
+        throw new Error(`[Security Error] Refusing to patch symlink-swapped file '${params.filePath}'`);
+      }
+      throw err;
     }
-
-    const original = fs.readFileSync(fullPath, 'utf8').split('\n');
+    try {
+    const original = fs.readFileSync(fd, 'utf8').split('\n');
     const patchLines = params.patch.split('\n');
     interface Hunk {
       oldStart: number;
@@ -247,7 +269,8 @@ export const patchTool: AgentTool<{ filePath: string; patch: string }> = {
       result.splice(idx, h.oldLines, ...h.newLines);
     }
 
-    fs.writeFileSync(fullPath, result.join('\n'), 'utf8');
+    fs.ftruncateSync(fd, 0);
+    fs.writeFileSync(fd, result.join('\n'), 'utf8');
 
     const { randomUUID } = await import('node:crypto');
     context.blackboard.appendArtifact({
@@ -258,6 +281,11 @@ export const patchTool: AgentTool<{ filePath: string; patch: string }> = {
     });
 
     return `Patch applied successfully to ${params.filePath} (${hunks.length} hunk(s)).`;
+    } finally {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
     });
   },
 };

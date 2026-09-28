@@ -49,20 +49,27 @@ export class StreamParser {
                 };
               }
 
-              // 2. Check delta choices (fall back to `message` for non-streaming-compatible gateways)
-              const choice = data.choices?.[0];
-              if (!choice) continue;
+              // 2. Check choices (all of them: n>1 used to silently drop choices[1..])
+              const choices = Array.isArray(data.choices) ? data.choices : [];
+              if (choices.length === 0) continue;
 
-              if (choice.finish_reason) {
-                yield {
-                  type: 'content',
-                  deltaText: '',
-                  finishReason: choice.finish_reason,
-                };
-              }
+              for (let ci = 0; ci < choices.length; ci++) {
+                const choice = choices[ci];
+                if (!choice) continue;
+                // Namespace parallel tool-call indices per choice so streams can't collide
+                const indexBase = ci * 1000;
 
-              const delta = choice.delta ?? choice.message;
-              if (!delta) continue;
+                if (choice.finish_reason) {
+                  yield {
+                    type: 'content',
+                    deltaText: '',
+                    finishReason: choice.finish_reason,
+                  };
+                }
+
+                // Fall back to `message` for non-streaming-compatible gateways
+                const delta = choice.delta ?? choice.message;
+                if (!delta) continue;
 
               // Thought / reasoning delta (DeepSeek, etc.)
               const reasoning = (delta as any).reasoning_content ?? (delta as any).reasoning;
@@ -88,7 +95,7 @@ export class StreamParser {
                   yield {
                     type: 'tool_call_delta',
                     toolCallDelta: {
-                      index: tc.index ?? 0,
+                      index: indexBase + (tc.index ?? 0),
                       id: tc.id,
                       name: tc.function?.name,
                       argumentsChunk: typeof chunk === 'string' ? chunk.slice(0, 262144) : chunk,
@@ -96,6 +103,7 @@ export class StreamParser {
                   };
                 }
               }
+              } // end per-choice loop
             } catch (err) {
               console.warn('[StreamParser] Error parsing SSE data JSON:', String(jsonStr).slice(0, 200));
             }

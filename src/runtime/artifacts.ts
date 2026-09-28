@@ -2,7 +2,6 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { Blackboard } from '../context/blackboard.js';
 import { ThreadMetricsReport } from '../persistence/telemetry-store.js';
-import { getTasksDir } from '../config/paths.js';
 
 export class ArtifactManager {
   public static saveRunSummary(
@@ -11,7 +10,9 @@ export class ArtifactManager {
     report: ThreadMetricsReport,
     blackboard: Blackboard
   ): string {
-    const summaryDir = path.join(getTasksDir(), threadId);
+    // Contract (test + run-task message + design.md + README): per-workspace
+    // `.agent/tasks/<threadId>/metrics_summary.json`. workspaceRoot is authoritative.
+    const summaryDir = path.join(workspaceRoot, '.agent', 'tasks', threadId);
     if (!fs.existsSync(summaryDir)) {
       fs.mkdirSync(summaryDir, { recursive: true });
     }

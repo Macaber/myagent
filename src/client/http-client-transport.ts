@@ -39,11 +39,21 @@ export class HttpAcpClientTransport implements AcpTransport {
       });
   }
 
-  public async connect(): Promise<void> {
-    const sseUrl = new URL('/events', this.baseUrl).toString();
+  /**
+   * Open the SSE stream. Pass session ids to subscribe only to those
+   * sessions' updates (server filters per-subscriber); omit for legacy
+   * broadcast behavior.
+   */
+  public async connect(sessionIds?: string[]): Promise<void> {
+    const sseUrl = new URL('/events', this.baseUrl);
+    if (sessionIds && sessionIds.length > 0) {
+      for (const id of sessionIds.slice(0, 100)) {
+        sseUrl.searchParams.append('sessionId', id);
+      }
+    }
 
     try {
-      const response = await fetch(sseUrl, {
+      const response = await fetch(sseUrl.toString(), {
         headers: { Accept: 'text/event-stream' },
         signal: this.abortController.signal,
       });

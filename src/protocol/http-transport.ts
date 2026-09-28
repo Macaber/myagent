@@ -7,12 +7,26 @@ export interface HttpTransportOptions {
   port?: number;
   host?: string;
   cors?: boolean;
+  /**
+   * Bearer token required for /rpc, /events and /api/dashboard/*.
+   * Default from MYAGENT_HTTP_TOKEN. Unset = open local use.
+   */
+  authToken?: string;
+  /**
+   * Strict SSE: session-targeted messages are delivered ONLY to explicit
+   * ?sessionId= subscribers (legacy broadcast clients stop receiving other
+   * sessions' traffic). Default from MYAGENT_SSE_STRICT. Enable together with
+   * authToken on shared deployments — session ids are unguessable, so an
+   * attacker can't subscribe to sessions they don't know.
+   */
+  sseStrict?: boolean;
 }
 
 export class HttpTransport implements AcpTransport {
   private server?: http.Server;
   private messageHandler?: MessageHandler;
-  private sseClients = new Set<http.ServerResponse>();
+  /** SSE subscribers. `sessions === null` means legacy client (receives everything). */
+  private sseClients = new Map<http.ServerResponse, { sessions: Set<string> | null; heartbeat?: NodeJS.Timeout }>();
   private pendingHttpResponses = new Map<string | number, http.ServerResponse>();
   private actualPort = 0;
   private isClosed = false;
@@ -21,6 +35,29 @@ export class HttpTransport implements AcpTransport {
 
   public onMessage(handler: MessageHandler): void {
     this.messageHandler = handler;
+  }
+
+  /**
+   * Extract the session/thread ids a message belongs to, for SSE routing.
+   * Returns null when the message carries no session affinity (broadcast).
+   */
+  private static messageSessions(message: JsonRpcRequest | JsonRpcResponse | JsonRpcNotification): string[] | null {
+    const params: any = (message as any).params;
+    if (!params || typeof params !== 'object') return null;
+    const ids: string[] = [];
+    for (const key of ['sessionId', 'threadId', 'turnId']) {
+      const v = params[key];
+      if (typeof v === 'string' && v.length > 0) ids.push(v);
+    }
+    // session/update nests the id one level deeper in some payload shapes
+    const nested = params.update && typeof params.update === 'object' ? params.update : null;
+    if (nested) {
+      for (const key of ['sessionId', 'threadId']) {
+        const v = nested[key];
+        if (typeof v === 'string' && v.length > 0) ids.push(v);
+      }
+    }
+    return ids.length > 0 ? Array.from(new Set(ids)) : null;
   }
 
   public send(message: JsonRpcRequest | JsonRpcResponse | JsonRpcNotification): void {
@@ -42,15 +79,66 @@ export class HttpTransport implements AcpTransport {
       }
     }
 
-    // 2. If it's a notification or event broadcast (or unsolicited agent request), stream to SSE clients
+    // 2. Notifications / agent-initiated requests go to SSE, but only to
+    // subscribers of the relevant session(s). Legacy subscribers (no
+    // ?sessionId=) still receive everything for backwards compatibility —
+    // unless strict mode is on, in which case session-targeted traffic is
+    // subscriber-only (session ids are unguessable; see session id generation).
+    const targets = HttpTransport.messageSessions(message);
+    const strict = this.isSseStrict();
     const ssePayload = `data: ${JSON.stringify(message)}\n\n`;
-    for (const client of this.sseClients) {
+    for (const [client, sub] of this.sseClients) {
       try {
+        if (targets) {
+          if (sub.sessions) {
+            if (!targets.some((t) => sub.sessions!.has(t))) continue;
+          } else if (strict) {
+            continue;
+          }
+        }
         client.write(ssePayload);
       } catch {
-        this.sseClients.delete(client);
+        this.dropSseClient(client);
       }
     }
+  }
+
+  private dropSseClient(res: http.ServerResponse): void {
+    const sub = this.sseClients.get(res);
+    if (sub?.heartbeat) clearInterval(sub.heartbeat);
+    this.sseClients.delete(res);
+  }
+
+  private getAuthToken(): string | undefined {
+    return this.options.authToken ?? process.env.MYAGENT_HTTP_TOKEN ?? undefined;
+  }
+
+  private isSseStrict(): boolean {
+    return this.options.sseStrict ?? process.env.MYAGENT_SSE_STRICT === 'true';
+  }
+
+  private corsOrigin(req: http.IncomingMessage): string {
+    if (this.getAuthToken()) {
+      // With auth enabled, echo the caller's Origin instead of '*'
+      const origin = req.headers.origin;
+      if (typeof origin === 'string' && origin.length > 0 && origin.length < 256) {
+        return origin;
+      }
+    }
+    return '*';
+  }
+
+  private checkAuth(req: http.IncomingMessage, res: http.ServerResponse, url: URL): boolean {
+    const token = this.getAuthToken();
+    if (!token) return true;
+    // /health stays open for load-balancer probes; preflight never carries auth
+    if (req.method === 'OPTIONS') return true;
+    if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/')) return true;
+    const header = req.headers.authorization || '';
+    if (header === `Bearer ${token}`) return true;
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Unauthorized: valid Bearer token required' }));
+    return false;
   }
 
   public async start(): Promise<number> {
@@ -81,12 +169,12 @@ export class HttpTransport implements AcpTransport {
   public async close(): Promise<void> {
     this.isClosed = true;
 
-    for (const client of this.sseClients) {
+    for (const [client] of this.sseClients) {
       try {
         client.end();
       } catch {}
+      this.dropSseClient(client);
     }
-    this.sseClients.clear();
 
     for (const [, res] of this.pendingHttpResponses) {
       try {
@@ -116,7 +204,8 @@ export class HttpTransport implements AcpTransport {
 
   private handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): void {
     if (this.options.cors !== false) {
-      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Origin', this.corsOrigin(req));
+      res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
       if (req.method === 'OPTIONS') {
@@ -127,6 +216,11 @@ export class HttpTransport implements AcpTransport {
     }
 
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+
+    // Auth gate for everything except /health (dashboard + RPC + SSE)
+    if (!this.checkAuth(req, res, url)) {
+      return;
+    }
 
     // Dashboard & Telemetry API
     if (handleDashboardHttpRequest(req, res, url)) {
@@ -145,7 +239,9 @@ export class HttpTransport implements AcpTransport {
       return;
     }
 
-    // GET /events (Server-Sent Events)
+    // GET /events (Server-Sent Events). Clients SHOULD subscribe with
+    // ?sessionId= (repeatable / comma-separated) to receive only their own
+    // sessions' updates. Without it the client is legacy and gets everything.
     if (req.method === 'GET' && (url.pathname === '/events' || url.pathname === '/sse')) {
       res.writeHead(200, {
         'Content-Type': 'text/event-stream',
@@ -153,10 +249,26 @@ export class HttpTransport implements AcpTransport {
         'Connection': 'keep-alive',
       });
       res.write(': connected\n\n');
-      this.sseClients.add(res);
+      const rawSubs = [
+        ...url.searchParams.getAll('sessionId'),
+        ...url.searchParams.getAll('session_id'),
+      ]
+        .flatMap((v) => v.split(','))
+        .map((v) => v.trim())
+        .filter((v) => v.length > 0);
+      const sessions = rawSubs.length > 0 ? new Set(rawSubs.slice(0, 100)) : null;
+      const heartbeat = setInterval(() => {
+        try {
+          res.write(': ping\n\n');
+        } catch {
+          this.dropSseClient(res);
+        }
+      }, 25000);
+      (heartbeat as any)?.unref?.();
+      this.sseClients.set(res, { sessions, heartbeat });
 
       req.on('close', () => {
-        this.sseClients.delete(res);
+        this.dropSseClient(res);
       });
       return;
     }

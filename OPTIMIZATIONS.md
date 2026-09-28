@@ -90,7 +90,78 @@
 
 ---
 
-## 7. 有意未动 / 后续
+## 8. 第 7 节清账（本轮）
+
+| # | 原遗留项 | 处理 | 文件 |
+|---|----------|------|------|
+| 8.1 | Worker/DirectLoop 内核统一 | 新 `agent-loop-core.ts`（聚合/解析/执行/桥接/分类复用），两端接入；DirectLoop 顺带修 silent-`{}`、串行、usage 覆盖 | 见 6.1 |
+| 8.2 | 三层缓存物化 | L1 常量 + 黑板 version + L2 memoize + 轻 ledger | 见 6.2 |
+| 8.3 | 工具并发文件锁 | per-path promise 队列，edit/write/patch 接入（20 并发写实测无丢失） | 见 6.3 |
+| 8.4 | grep/glob 异步化 | `opendir`+`lstat` 永不跟随链接 + 上限/超时/abort/并发读；另修 `**/` 顶层零命中 | 见 6.4 |
+| 8.5 | export 流式 + delete 递归 CTE | chunked 流式（O(1) 内存）+ 递归 CTE 全后代单事务删（孙辈实测清零）+ clear 事务化 | 见 3.10/3.11 |
+| 8.6 | cwd 存在性强制 | 折中：默认保持逻辑上下文语义（兼容 list 过滤键），新增 `strictCwd` 选项 + `MYAGENT_STRICT_CWD` 供加固部署 | `src/index.ts` |
+| 8.7 | `subagentSteps` 错挂 | 按 `taskDescription` 精确匹配、每 child 只消费一次、batch 逐 spec 匹配；无 args 的老 fixture 宽容首个未消费；测试 fixture 改 realistic `{args}` 形状 | `src/dashboard/dashboard-service.ts`，`tests/hierarchical-session-telemetry.test.ts` |
+| 8.8 | edit/write 跨进程 TOCTOU | `WorkspaceJail.openWorkspaceFile()`：symlink 预解（仍 jail 校验）+ `O_NOFOLLOW` 打开，fd 钉死 inode，swap 变 ELOOP 拒绝；edit 加 5MB 上限；write `O_EXCL` 原子防存在竞态 | `src/security/workspace-jail.ts`，`src/tools/core-tools.ts`，`src/tools/extended-tools.ts` |
+| 8.9 | 工具级超时/并发上限 | 网关信号量（默认 8，`MAX_TOOL_CONCURRENCY`）+ 等待超时（默认 120s，`MAX_TOOL_TIMEOUT_MS`，钳 5s..600s）+ caller/timeout 联动 abort；race 兜底不等待忽略 signal 的工具；实测 hang 工具 5s 熔断并通知 abort，20 并发 fast 全过。附带修 `Promise.race` 漏 `run` 致永久 hang 的真 bug | `src/tools/tool-registry.ts` |
+| 8.10 | 状态机语义 | 法定语义注释 + `isTerminalState()` / `canRetryFrom()`；`transitionTo` 报错附允许列表；终态重入仅经显式 retry（`setPrompt`/`resumeTask` + `BreakpointResumer` 全完成拒绝），COMPLETED 线程重跑保持幂等 no-op | `src/runtime/state-machine.ts` |
+| 8.11 | 配置集中化 | 新 `src/config/agent-config.ts`（校验+钳制，每次 fresh 读不断测试）；loop-detector/worker/direct-loop/task-runner/assembler 全迁移 | `src/config/agent-config.ts`（新） |
+| 8.12 | sanitize 丢 id + `choices[n>1]` 丢弃 | 缺 id 生成占位 id 保配对；多 choice 内容拼接 + tool index 按 choice 命名空间（`ci*1000`）；实测 `AB` + `stop` 透出 | `src/provider/openai-provider.ts`，`src/provider/stream-parser.ts` |
+| 8.13 | SSE 广播鉴权/CORS/`handleDashboard` 前置 | `HttpTransport` 加 `authToken`（`MYAGENT_HTTP_TOKEN`）：`/rpc`·`/events`·`/api/*` 要 Bearer，`/health` 保持开放；开鉴权后 CORS 回显 Origin + `Vary`；非 loopback 无 token 启动告警 + `--host=` 参数。SSE 仍是可信客户端通道（见残留 R.3） | `src/protocol/http-transport.ts`，`src/index.ts` |
+| 8.14 | 契约修复（顺手） | `saveRunSummary` 忽略 `workspaceRoot` 写全局目录，与 test/run-task/design.md/README 四方契约相悖，改回 workspace `.agent/tasks/<id>/`（此前靠 /tmp 残留文件假装通过） | `src/runtime/artifacts.ts` |
+
+---
+
+## 10. 第 9 节清账（本轮，四项全修）
+
+| # | 原残留项 | 处理 | 文件 |
+|---|----------|------|------|
+| 10.1 | R.1 SSE 出站广播 | SSE 支持 `?sessionId=`（可重复/逗号分隔，上限 100）订阅；`send()` 按 `sessionId/threadId/turnId`（含嵌套 update）定向投递，未订阅该 session 的收不到；无参老客户端保持全量兼容；加 25s 心跳 + 关闭清理。实测：订阅端只收到 sess_A，兼容端两者都收到。`HttpAcpClientTransport.connect(sessionIds?)` 透传订阅 | `src/protocol/http-transport.ts`，`src/client/http-client-transport.ts` |
+| 10.2 | R.2 MCP 孤儿进程 | stdio spawn 改 `detached` 进程组；`close()`/请求超时/外部 abort 一律进程组杀 + 断连标记（wedged server 不再遗留）；`request()` 接 `AbortSignal`（超时与取消竞态安全，`settled` 守卫 + timer unref）；响应 buffer 8MB 上限；HTTP 变体加 15s/60s 超时 + signal 合并；`McpManager` 注入工具透传 `ctx.abortSignal`（接口兼容，可选参数） | `src/mcp/mcp-client.ts`，`src/mcp/mcp-manager.ts` |
+| 10.3 | R.3 headless question 记录式 | CLI（`run-task.ts`）注册 `onCreateElicitation`：TTY 下 readline 真阻塞问答并回 `accept/cancel`，非 TTY 明确 `cancel` 并打印问题（不再伪造 submit）。`question` 工具经 `elicitation/create` 桥接，答案写黑板；实测 `User response (accept): yes` | `scripts/run-task.ts`，`src/tools/extended-tools.ts`（桥接前轮已埋） |
+| 10.4 | R.4 `getSessionDetail` 大查询 | 家族 steps 单查询（子查询代替动态 IN，999 变量上限崩溃消除）+ turns/steps 全显式列 + `user_prompt` 列缺失探测（老 fixture 库兼容，修了 `multiagent.db` 回归）+ sessionRow 显式列。往返：7→5；内存：详情仍全量（单会话级可接受，export 已流式） | `src/dashboard/dashboard-service.ts` |
+| 10.5 | 顺手：回归修复 | `Promise.race` 漏 `run` 致全工具永久 hang（全量套件 180s 卡死根因）；`saveRunSummary` 无视 `workspaceRoot`（靠 /tmp 残留假装通过）改回四方契约路径；dashboard fixture 改 realistic `{args}` 形状 | `src/tools/tool-registry.ts`，`src/runtime/artifacts.ts`，`tests/hierarchical-session-telemetry.test.ts` |
+
+---
+
+## 12. 第 11 节清账（本轮：R.5/R.6/R.7 + 网关/写路径/解析）
+
+| # | 原残留项 | 处理 | 文件 |
+|---|----------|------|------|
+| 12.1 | R.5 MCP 超时后不自动重挂 | `McpManager.callServerTool()`：传输死亡错误（超时/abort/断连/崩溃）自动重挂一次并重试；重挂按 server 去重 + 2s 冷却；注入工具经 manager 路由（接口兼容）。实测 black-hole server 超时熔断且进程组被回收 | `src/mcp/mcp-manager.ts` |
+| 12.2 | R.5b MCP 孤儿进程 | stdio `detached` 进程组；`close()`/超时/abort 组杀 + 断连；请求接 `AbortSignal`（`settled` 守卫 + timer unref）；响应 buffer 8MB 熔断；HTTP 变体超时 + signal 合并；注入工具透传 abort | `src/mcp/mcp-client.ts` |
+| 12.3 | R.6 SSE 订阅自报 | `sseStrict` 选项 + `MYAGENT_SSE_STRICT`：开启后 session 定向流量只投递显式订阅者（legacy 不再兜底）；自动 sessionId 加 crypto 随机段不可猜；`connect(sessionIds?)` 透传；CLI `--host=` + 非 loopback 无 token 告警。实测 strict 下订阅端 1A/0B、legacy 0A/0B | `src/protocol/http-transport.ts`，`src/client/http-client-transport.ts`，`src/index.ts` |
+| 12.4 | R.7 非 TTY question 无着落 | 新 `ElicitationBroker`（进程单例）：`createElicitationBridge` 对 dispatcher 与 broker 双赛，先答先得、输者撤销；Dashboard 新增 `GET /elicitations/pending` + `POST /elicitations/answer`（bounded body）；CLI（run-task）注册 TTY readline 真阻塞 handler，非 TTY 明确 cancel；`question` 工具加 abort 竞态；broker 条目超时 + 200 条上限。实测 ask→pending→answer 全链通 | `src/engine/elicitation-broker.ts`（新），`src/engine/agent-loop-core.ts`，`src/tools/extended-tools.ts`，`src/dashboard/dashboard-router.ts`，`scripts/run-task.ts` |
+| 12.5 | 工具网关无上限 | 信号量并发门（默认 8，`MAX_TOOL_CONCURRENCY`）+ 等待超时（默认 120s，`MAX_TOOL_TIMEOUT_MS` 钳 5s..600s）+ caller/timeout 联动 abort + 不等待忽略 signal 的工具；实测 hang 工具按配置熔断并通知 abort | `src/tools/tool-registry.ts` |
+| 12.6 | 写路径 TOCTOU | `WorkspaceJail.openWorkspaceFile()`：symlink 预解（仍 jail 校验）+ `O_NOFOLLOW`，fd 钉死 inode；write `O_EXCL` 原子防存在竞态；edit 5MB 上限 | `src/security/workspace-jail.ts`，`src/tools/core-tools.ts`，`src/tools/extended-tools.ts` |
+| 12.7 | 配置散落 | 新 `agent-config.ts`（校验+钳制、fresh 读不断测试），loop-detector/worker/direct-loop/task-runner/assembler 全迁移 | `src/config/agent-config.ts`（新） |
+| 12.8 | 解析小项 | sanitize 缺 id 生成占位保配对；多 choice 内容拼接 + tool index 按 choice 命名空间；HTTP token 门 + CORS 回显（`checkAuth` 误替换 `start` 的事故当场修复） | `src/provider/*`，`src/protocol/http-transport.ts` |
+
+---
+
+## 13. 残留（诚实版，v4 — 目前为空）
+
+- 本轮后无已知 P0–P2 残留。观察项：MCP 重挂失败时错误透传（需手动 remount）；SSE strict 默认关闭（兼容优先）；broker 默认 10min 超时（`MYAGENT_ELICITATION_TIMEOUT_MS` 可调）。
+
+---
+
+## 11. 残留（诚实版，v3 — 历史归档，R.5/R.6/R.7 已在 §12 清账）
+
+- **R.5 MCP 超时后不自动重挂**：超时/取消杀进程组后该 server 标记断连，后续调用 fast-fail，需手动 `mcp/unmount` + `mcp/mount`（或重启）。自动重挂待立项。
+- **R.6 SSE 仍信任订阅声明**：`?sessionId=` 是客户端自报，恶意订阅者可订阅他人 session。配合 `MYAGENT_HTTP_TOKEN` 使用；细粒度 ACL 待产品决策。
+- **R.7 非 TTY 的 dashboard resume 下 question 仍 UNANSWERED**：如实记录不幻觉；真阻塞需交互运行时，待立项。
+
+---
+
+## 9. 残留（诚实版，v2 — 历史归档，R.1–R.4 已在 §10 清账）
+
+- **R.1 SSE 出站请求可见性**：agent→client 主动请求（permission 载荷）仍广播给全部 SSE 订阅者。根治需按 session 订阅重做传输层；现以 token 门 + 非 loopback 告警收敛到可信客户端。
+- **R.2 MCP 工具超时**：网关 race 不再无限等待，但忽略 signal 的 MCP 子进程可能成孤儿。需 `mcp-client` spawn 接 signal + 进程组杀（`bash` 同款），单独立项。
+- **R.3 `question` 无 dispatcher 时仍是记录式**：headless 明确 UNANSWERED，比原来诚实；真阻塞需 TUI/CLI 起事件循环，待交互运行时立项。
+- **R.4 `getSessionDetail` 仍是 6 往返 + `SELECT *`**：错挂已修、list 已收敛；详情大查询重写（CTE 合并 + 列裁剪 + IN 分批）风险中等，待单独立项。
+
+---
+
+## 7. 有意未动 / 后续（历史归档，多数已在 §8 清账）
 
 - **cwd 存在性强制**：试过，不兼容 `session/list` 的 cwd 过滤键语义（测试用 `/workspace/projectA` 等虚拟键）而回退。边界由每线程 jail + `requireAuth` 保证。
 - **`getSessionDetail` 的 `subagentSteps` 归属启发式**（`childRows.find` 恒 true 错挂）：本轮未动——改精确匹配需调用链透传 callId，风险大于收益，待协议层加 parent 字段后修。

@@ -10,6 +10,7 @@ import { ToolRegistry, ToolExecutionContext } from '../tools/tool-registry.js';
 import { TurnContext } from '../runtime/turn-context.js';
 import { LoopDetector } from './loop-detector.js';
 import { ErrorClassifier } from './error-classifier.js';
+import { elicitationBroker } from './elicitation-broker.js';
 
 export const MAX_TOOL_ARGS_CHARS = 262144;
 
@@ -300,7 +301,16 @@ export function createElicitationBridge(
 ): ToolExecutionContext['requestElicitation'] {
   if (!turnContext.dispatcher) return undefined;
   return async (params: { question: string; options?: string[]; threadId: string; turnId?: string }) => {
-    const res: any = await turnContext.dispatcher!.requestClient(
+    // Broker entry first: headless flows (dashboard resume) have no live client,
+    // so the dispatcher side would hang until timeout. Race both sides and take
+    // whichever answers first, withdrawing the other.
+    const brokerEntry = elicitationBroker.request(
+      params.threadId,
+      params.turnId,
+      params.question,
+      params.options
+    );
+    const viaDispatcher = turnContext.dispatcher!.requestClient<any, any>(
       'elicitation/create',
       {
         mode: 'form',
@@ -315,10 +325,16 @@ export function createElicitationBridge(
         sessionId: params.threadId,
       },
       300000
-    );
-    return {
+    ).then((res: any) => ({
       answer: res?.content?.answer ?? res?.values?.answer ?? res?.answer ?? undefined,
       action: String(res?.action ?? 'cancel'),
-    };
+    }));
+    // Swallow the loser's late settlement
+    viaDispatcher.catch(() => {});
+    try {
+      return await Promise.race([viaDispatcher, brokerEntry.promise]);
+    } finally {
+      elicitationBroker.cancel(brokerEntry.id);
+    }
   };
 }
